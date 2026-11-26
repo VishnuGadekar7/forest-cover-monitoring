@@ -53,7 +53,37 @@ export default function STACMap({ onQuery, loading }: STACMapProps) {
     return totalEstimatedPixels > MAX_PIXEL_LIMIT;
   };
 
-  // 1. Initialize Map and Layers
+  // 1. Hydrate state from LocalStorage on mount
+  useEffect(() => {
+    const savedW = localStorage.getItem("stac_west");
+    const savedS = localStorage.getItem("stac_south");
+    const savedE = localStorage.getItem("stac_east");
+    const savedN = localStorage.getItem("stac_north");
+    const savedDateT1 = localStorage.getItem("stac_dateT1");
+    const savedDateT2 = localStorage.getItem("stac_dateT2");
+
+    if (savedW) setWest(savedW);
+    if (savedS) setSouth(savedS);
+    if (savedE) setEast(savedE);
+    if (savedN) setNorth(savedN);
+    if (savedDateT1) setDateT1(savedDateT1);
+    if (savedDateT2) setDateT2(savedDateT2);
+  }, []);
+
+  // 2. Persist state to LocalStorage on change
+  useEffect(() => {
+    if (west) localStorage.setItem("stac_west", west);
+    if (south) localStorage.setItem("stac_south", south);
+    if (east) localStorage.setItem("stac_east", east);
+    if (north) localStorage.setItem("stac_north", north);
+  }, [west, south, east, north]);
+
+  useEffect(() => {
+    if (dateT1) localStorage.setItem("stac_dateT1", dateT1);
+    if (dateT2) localStorage.setItem("stac_dateT2", dateT2);
+  }, [dateT1, dateT2]);
+
+  // 3. Initialize Map and Layers
   useEffect(() => {
     if (!mapRef.current) return;
 
@@ -137,6 +167,35 @@ export default function STACMap({ onQuery, loading }: STACMapProps) {
         });
 
         mapInstance.current = map;
+
+        // Auto-draw rectangle on map load if coordinates exist in cache
+        const savedW = localStorage.getItem("stac_west");
+        const savedS = localStorage.getItem("stac_south");
+        const savedE = localStorage.getItem("stac_east");
+        const savedN = localStorage.getItem("stac_north");
+
+        if (savedW && savedS && savedE && savedN) {
+          const w = parseFloat(savedW);
+          const s = parseFloat(savedS);
+          const ea = parseFloat(savedE);
+          const n = parseFloat(savedN);
+
+          if (!isNaN(w) && !isNaN(s) && !isNaN(ea) && !isNaN(n) && w < ea && s < n) {
+            const bounds = leaflet.latLngBounds([s, w], [n, ea]);
+            const tooLarge = checkAreaLimit(w, s, ea, n);
+            setIsTooLarge(tooLarge);
+
+            leaflet.rectangle(bounds, {
+              color: tooLarge ? "#ef4444" : "#22c55e",
+              fillColor: tooLarge ? "#ef4444" : "#22c55e",
+              fillOpacity: 0.2,
+              weight: 2,
+            }).addTo(map);
+
+            map.fitBounds(bounds, { padding: [30, 30] });
+            setBbox([w, s, ea, n]);
+          }
+        }
       });
     });
 
@@ -177,7 +236,7 @@ export default function STACMap({ onQuery, loading }: STACMapProps) {
     const tooLarge = checkAreaLimit(w, s, ea, n);
     setIsTooLarge(tooLarge);
 
-    const rect = L.rectangle(bounds, {
+    L.rectangle(bounds, {
       color: tooLarge ? "#ef4444" : "#22c55e",
       fillColor: tooLarge ? "#ef4444" : "#22c55e",
       fillOpacity: 0.2,

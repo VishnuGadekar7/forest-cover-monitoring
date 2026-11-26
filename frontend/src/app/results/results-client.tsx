@@ -99,7 +99,8 @@ export default function ResultsClient() {
     );
   }
 
-  const lossColor = result.percentage_change < 0 ? "red" : "green";
+  // Determine if this result came from the multi-class (snow/cloud) pipeline
+  const isMultiClass = result?.change_map_url?.includes("hybrid") || (result as any)?.detect_snow_clouds === true;
 
   return (
     <div className="min-h-screen bg-[#0a0f1a] relative">
@@ -302,20 +303,94 @@ export default function ResultsClient() {
           ))}
         </div>
 
-        {/* ── Change colour legend ─────────────────────────────────────────── */}
+        {/* ── Dynamic Change Colour Legend ─────────────────────────────────── */}
         <div className="glass-card p-5 mb-8 fade-in-up">
           <h3 className="text-sm font-semibold text-slate-300 mb-4 flex items-center gap-2">
-            <Map className="w-4 h-4 text-blue-400" /> Change Map Legend
+            <Map className="w-4 h-4 text-blue-400" /> 
+            {isMultiClass ? "Multi-Class Legend" : "Change Map Legend"}
           </h3>
           <div className="flex flex-wrap gap-6 text-sm">
-            {[
-              { color: "bg-red-500", label: "Forest Loss", desc: "Was forest in T₁, non-forest in T₂" },
-              { color: "bg-green-500", label: "Forest Gain", desc: "Was non-forest in T₁, forest in T₂" },
-              { color: "bg-white", label: "Stable Forest", desc: "Forest in both T₁ and T₂" },
-              { color: "bg-slate-900 border border-slate-700", label: "Non-Forest", desc: "Non-forest in both epochs" },
-            ].map(({ color, label, desc }) => (
+{(isMultiClass
+  ? [
+      // ══════════════════════════════════════════════════════════
+      // MULTI-CLASS MODE LEGEND
+      // ══════════════════════════════════════════════════════════
+      { 
+        color: "bg-red-500", 
+        label: "Forest Loss", 
+        desc: "Deforestation detected",
+        icon: "▼"
+      },
+      { 
+        color: "bg-green-500", 
+        label: "Forest Gain", 
+        desc: "New vegetation detected",
+        icon: "▲"
+      },
+      { 
+        color: "bg-white border-2 border-slate-300", 
+        label: "Stable Forest", 
+        desc: "Persistent forest canopy",
+        icon: "■"
+      },
+      { 
+        color: "bg-blue-500", 
+        label: "Water", 
+        desc: "Persistent water bodies",
+        icon: "~"
+      },
+      { 
+        color: "bg-cyan-400", 
+        label: "Snow & Ice", 
+        desc: "Persistent snow cover",
+        icon: "❄"
+      },
+      { 
+        color: "bg-orange-500", 
+        label: "Clouds", 
+        desc: "Obscured by clouds",
+        icon: "☁"
+      },
+      { 
+        color: "bg-black border border-slate-600", 
+        label: "Bare Ground", 
+        desc: "Non-forest areas (urban/soil)",
+        icon: "□"
+      },
+    ]
+  : [
+      // ══════════════════════════════════════════════════════════
+      // BINARY MODE LEGEND
+      // ══════════════════════════════════════════════════════════
+      { 
+        color: "bg-red-500", 
+        label: "Forest Loss", 
+        desc: "Was forest in T₁, non-forest in T₂",
+        icon: "▼"
+      },
+      { 
+        color: "bg-green-500", 
+        label: "Forest Gain", 
+        desc: "Was non-forest in T₁, forest in T₂",
+        icon: "▲"
+      },
+      { 
+        color: "bg-white border-2 border-slate-300", 
+        label: "Stable Forest", 
+        desc: "Forest in both T₁ and T₂",
+        icon: "■"
+      },
+      { 
+        color: "bg-black border border-slate-600", 
+        label: "Non-Forest", 
+        desc: "Non-forest in both epochs",
+        icon: "□"
+      },
+    ]
+            ).map(({ color, label, desc }) => (
               <div key={label} className="flex items-start gap-3">
-                <span className={`w-5 h-5 rounded mt-0.5 shrink-0 ${color}`} />
+                {/* Ensure Tailwind compiles these custom hex colors by keeping them written out inside the array above */}
+                <span className={`w-5 h-5 rounded mt-0.5 shrink-0 shadow-sm ${color}`} />
                 <div>
                   <p className="font-medium text-slate-200">{label}</p>
                   <p className="text-xs text-slate-500">{desc}</p>

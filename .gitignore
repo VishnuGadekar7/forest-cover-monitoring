@@ -32,3 +32,10 @@ backend/app/weights/*.pth
 backend/scripts
 backend/static/historic_images/
 backend/static/news_data/
+
+.gitignore
+backend/static/historic_images/
+backend/static/news_data/incidents.json
+backend/static/news_data/historic_incidents.json
+
+backend/static/metadata/

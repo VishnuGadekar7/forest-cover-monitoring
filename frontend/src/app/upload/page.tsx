@@ -14,23 +14,17 @@ import { motion, AnimatePresence } from "framer-motion";
 
 // Store result in localStorage array so we can build a history page
 function storeResult(result: ChangeDetectionResult): string {
-  // Get existing history, or an empty array if it doesn't exist
   const existingHistory = JSON.parse(localStorage.getItem("prediction_history") || "[]");
 
-  // Ensure the result has a timestamp
   const resultToSave = {
     ...result,
     timestamp: Date.now()
   };
 
-  // Add to the front of the array (newest first)
   existingHistory.unshift(resultToSave);
-
-  // Cap history at 100 items to prevent localStorage overflow
   const cappedHistory = existingHistory.slice(0, 100);
   localStorage.setItem("prediction_history", JSON.stringify(cappedHistory));
 
-  // Return the ID so the router knows where to navigate
   return resultToSave.id;
 }
 
@@ -45,7 +39,8 @@ export default function UploadPage() {
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
-  const canDetect = imageT1 && imageT2 && !loading;
+  // Cast strictly to boolean to guarantee SSR/Client DOM parity
+  const canDetect = Boolean(imageT1 !== null && imageT2 !== null && !loading);
 
   const handleDetect = async () => {
     if (!imageT1 || !imageT2) return;
@@ -53,7 +48,6 @@ export default function UploadPage() {
     setProgress(0);
     setError(null);
     try {
-      // Pass settings to the API wrapper
       const result = await detectChange(imageT1, imageT2, selectedModel, settings, setProgress);
       const savedId = storeResult(result);
       router.push(`/results?id=${savedId}`);
@@ -68,14 +62,13 @@ export default function UploadPage() {
     setLoading(true);
     setError(null);
     try {
-      // Spread settings into the STAC query payload
       const result = await detectChangeAutomated({
         bbox,
         date_t1: dateT1,
         date_t2: dateT2,
         max_cloud_cover: 20,
         model_name: selectedModel,
-		...settings
+        ...settings
       });
       const savedId = storeResult(result);
       router.push(`/results?id=${savedId}`);
@@ -92,7 +85,6 @@ export default function UploadPage() {
     setProgress(0);
     setError(null);
     try {
-      // Pass settings to the API wrapper
       const result = await detectForestSnow(imageT1, imageT2, selectedModel, settings, setProgress);
       const savedId = storeResult(result);
       router.push(`/results?id=${savedId}`);
@@ -109,7 +101,6 @@ export default function UploadPage() {
       err?.message ??
       "An unexpected error occurred. Is the backend running?";
     setError(msg);
-    // Auto-scroll to error
     setTimeout(() => {
       document.getElementById("error-box")?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }, 100);
@@ -122,6 +113,7 @@ export default function UploadPage() {
       <main className="pt-24 pb-16 px-4 max-w-5xl mx-auto">
         {/* Back Button */}
         <button
+          type="button"
           onClick={() => router.back()}
           className="flex items-center gap-2 mb-8 px-4 py-2 rounded-lg bg-slate-800/50 border border-slate-700 text-slate-400 hover:bg-slate-800 hover:text-slate-200 transition-all font-semibold text-sm"
         >
@@ -148,6 +140,7 @@ export default function UploadPage() {
         <div className="flex justify-center mb-10 overflow-x-auto pb-4">
           <div className="bg-slate-900/50 p-1.5 rounded-2xl border border-slate-800/50 flex items-center gap-1.5 backdrop-blur-md min-w-max">
             <button
+              type="button"
               onClick={() => setActiveTab("manual")}
               className={`flex items-center gap-2.5 px-7 py-2.5 rounded-xl text-sm font-bold transition-all duration-300 ${activeTab === "manual" ? "bg-slate-800 text-white shadow-lg ring-1 ring-slate-700/50" : "text-slate-500 hover:text-slate-300"}`}
             >
@@ -155,6 +148,7 @@ export default function UploadPage() {
               Manual Upload
             </button>
             <button
+              type="button"
               onClick={() => setActiveTab("automated")}
               className={`flex items-center gap-2.5 px-7 py-2.5 rounded-xl text-sm font-bold transition-all duration-300 ${activeTab === "automated" ? "bg-slate-800 text-white shadow-lg ring-1 ring-slate-700/50" : "text-slate-500 hover:text-slate-300"}`}
             >
@@ -162,6 +156,7 @@ export default function UploadPage() {
               Automated Ingestion
             </button>
             <button
+              type="button"
               onClick={() => setActiveTab("snow")}
               className={`flex items-center gap-2.5 px-7 py-2.5 rounded-xl text-sm font-bold transition-all duration-300 ${activeTab === "snow" ? "bg-slate-800 text-white shadow-lg ring-1 ring-slate-700/50" : "text-slate-500 hover:text-slate-300"}`}
             >
@@ -184,10 +179,14 @@ export default function UploadPage() {
                 className="bg-transparent text-slate-200 text-sm font-bold outline-none cursor-pointer py-2 pr-6 appearance-none hover:text-white transition-colors"
               >
                 <option value="attention_unet" className="bg-slate-900">Attention U-Net (Default)</option>
-                <option value="resnet_unet" className="bg-slate-900">ResNet U-Net (Fast)</option>
-                <option value="trans_unet" className="bg-slate-900">Trans-UNet (Advanced)</option>
+                 <option value="resnet_unet" className="bg-slate-900">ResNet U-Net (Fast)</option>
+                 <option value="unet" className="bg-slate-900">U-Net (ResNet34)</option>
+                 <option value="unetpp" className="bg-slate-900">UNet++ (Nested)</option>
+                 <option value="unetpp_attn" className="bg-slate-900">UNet++ Attention (SCSE)</option>
+                 <option value="transnet" className="bg-slate-900">TransNet (Hybrid)</option>
+                 <option value="trans_unet" className="bg-slate-900">Trans-UNet (Advanced)</option>
+                 <option value="transunetpp" className="bg-slate-900">TransUNet++ (Transformer)</option>
               </select>
-              {/* Custom tiny chevron for the select */}
               <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none">
                 <span className="text-[10px] text-slate-500 transition-colors group-hover:text-slate-300">▼</span>
               </div>
@@ -259,6 +258,8 @@ export default function UploadPage() {
                 <div className="mt-10 flex justify-center">
                   <button
                     id="detect-button"
+                    type="button"
+                    suppressHydrationWarning
                     onClick={activeTab === "snow" ? handleSnowDetect : handleDetect}
                     disabled={!canDetect}
                     className={`relative flex items-center gap-3 px-12 py-4 rounded-2xl font-bold text-base transition-all duration-300 ${canDetect

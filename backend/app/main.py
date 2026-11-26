@@ -38,7 +38,7 @@ async def lifespan(app: FastAPI):
     print("Forest Monitor -- pre-computing live news...")
     try:
         start_time = time.time()
-        generate_real_time_incidents()
+        #generate_real_time_incidents()
         elapsed = time.time() - start_time
         print(f"News pre-computation completed in {elapsed:.2f}s")
     except Exception as e:

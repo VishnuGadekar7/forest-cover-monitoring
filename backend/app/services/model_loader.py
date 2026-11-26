@@ -6,9 +6,14 @@ caches it for the lifetime of the process. Thread-safe via Python's GIL
 combined with the single-initialisation guard.
 
 Supported model keys:
-  - "attention_unet"  (default)
-  - "resnet_unet"
-  - "transnet"
+  - "attention_unet"  (default)  — custom Attention U-Net (PyTorch)
+  - "resnet_unet"     — smp.Unet(resnet34) (PyTorch)
+  - "unet"            — alias for resnet_unet (smp.Unet resnet34)
+  - "unetpp"          — smp.UnetPlusPlus(resnet34) (PyTorch)
+  - "unetpp_attn"     — smp.UnetPlusPlus(resnet34, SCSE attention) (PyTorch)
+  - "transnet"        — custom TransNet (PyTorch)
+  - "trans_unet"      — smp.Unet(MiT-B1 encoder) (PyTorch)
+  - "transunetpp"     — custom TransUNet++ (Conv encoder + Transformer bottleneck + UNet++ decoder)
 
 Configuration via environment variables:
   MODEL_NAME   : which architecture to load (default: attention_unet)
@@ -32,8 +37,12 @@ logger = logging.getLogger(__name__)
 _MODEL_REGISTRY: dict[str, str] = {
     "attention_unet": "app.models.attention_unet",
     "resnet_unet":    "app.models.resnet_unet",
+    "unet":           "app.models.resnet_unet",   # smp.Unet(resnet34) — same skeleton as resnet_unet
+    "unetpp":         "app.models.unetpp",
+    "unetpp_attn":    "app.models.unetpp_attn",
     "transnet":       "app.models.transnet",
-	"trans_unet":     "app.models.trans_unet"
+    "trans_unet":     "app.models.trans_unet",
+    "transunetpp":    "app.models.transunetpp",
 }
 
 WEIGHTS_DIR = Path(__file__).resolve().parents[1] / "weights"
@@ -44,7 +53,22 @@ def _resolve_device(preference: str) -> torch.device:
     return torch.device(preference)
 
 
-def _import_and_build(model_name: str, device: torch.device) -> nn.Module:
+def _detect_input_channels(state_dict: dict) -> Optional[int]:
+    """Inspect state_dict to find the expected input channels of the first conv layer.
+
+    Looks for the first 4D weight tensor (conv weight: [out, in, kH, kW])
+    where in is 3, 4, or 5. State dicts are ordered, so the first match is
+    typically the model's input conv layer.
+    """
+    for key, value in state_dict.items():
+        if key.endswith('.weight') and value.ndim == 4:
+            in_ch = int(value.shape[1])
+            if in_ch in (3, 4, 5):
+                return in_ch
+    return None
+
+
+def _import_and_build(model_name: str, device: torch.device, in_channels: int = 4) -> nn.Module:
     """Dynamically import the requested PyTorch model module and call build_model()."""
     if model_name not in _MODEL_REGISTRY:
         raise ValueError(
@@ -53,12 +77,15 @@ def _import_and_build(model_name: str, device: torch.device) -> nn.Module:
         )
     import importlib
     module = importlib.import_module(_MODEL_REGISTRY[model_name])
-    model: nn.Module = module.build_model()
+    model: nn.Module = module.build_model(in_channels=in_channels)
     return model.to(device)
 
 
-def _load_weights(model: nn.Module, weights_path: Optional[Path], device: torch.device) -> nn.Module:
-    """Load pretrained PyTorch weights if a .pth file exists; otherwise run with random init."""
+def _load_weights(model: nn.Module, weights_path: Optional[Path], device: torch.device) -> int:
+    """Load pretrained PyTorch weights if a .pth file exists.
+
+    Returns the detected input channel count (or None if no weights).
+    """
     if weights_path and weights_path.exists():
         state_dict = torch.load(str(weights_path), map_location=device)
         # Handle both raw state_dicts and checkpoint dicts with 'model_state_dict' key
@@ -66,18 +93,20 @@ def _load_weights(model: nn.Module, weights_path: Optional[Path], device: torch.
             state_dict = state_dict["model_state_dict"]
         model.load_state_dict(state_dict, strict=True)
         logger.info(f"Loaded weights from {weights_path}")
+        return _detect_input_channels(state_dict)
     else:
         logger.warning(
             "No weight file found -- running with random initialisation. "
             "Place your .pth or .h5 file in backend/weights/ to enable real inference."
         )
-    return model
+        return None
 
 
 class ModelLoader:
     """
     Manages loading and caching of different segmentation models.
-    Supports Attention U-Net, ResNet U-Net, and TransNet.
+    Supports all 8 architectures: attention_unet, resnet_unet, unet,
+    unetpp, unetpp_attn, transnet, trans_unet, transunetpp.
     """
     _instances: dict[str, "ModelLoader"] = {}
 
@@ -92,7 +121,12 @@ class ModelLoader:
         weight_map = {
             "attention_unet": "attention_unet_best.h5",
             "resnet_unet": "resnet_unet.pth",
-            "trans_unet": "trans_unet.pth"
+            "unet": "resnet_unet.pth",          # shares skeleton with resnet_unet
+            "unetpp": "unetpp.pth",
+            "unetpp_attn": "unetpp_attn.pth",
+            "trans_unet": "trans_unet.pth",
+            "transnet": "transnet.pth",
+            "transunetpp": "transunetpp.pth",
         }
         
         specific_weight = weight_map.get(model_name)
@@ -132,6 +166,7 @@ class ModelLoader:
 
             self.is_keras = True
             self.device = "tf-auto"
+            self.expected_in_ch = 4
             return
 
         # ---------------------------------------------------------
@@ -139,9 +174,30 @@ class ModelLoader:
         # ---------------------------------------------------------
         self.device = _resolve_device(device_pref)
         logger.info(f"Loading PyTorch model {model_name} on {self.device}...")
-        
-        self.model = _import_and_build(model_name, self.device)
-        _load_weights(self.model, weights_path, self.device)
+
+        # Dry-run: load state_dict to detect expected input channels
+        # before building the model, so we pass the right in_channels.
+        state_dict = None
+        if weights_path and weights_path.exists():
+            state_dict = torch.load(str(weights_path), map_location=self.device)
+            if "model_state_dict" in state_dict:
+                state_dict = state_dict["model_state_dict"]
+            expected_in_ch = _detect_input_channels(state_dict)
+            if expected_in_ch is not None:
+                logger.info(f"Checkpoint expects {expected_in_ch} input channels")
+        else:
+            expected_in_ch = None
+
+        # Build model with detected input channels (default 4)
+        build_in_ch = expected_in_ch if expected_in_ch is not None else 4
+        self.model = _import_and_build(model_name, self.device, in_channels=build_in_ch)
+        self.expected_in_ch = build_in_ch
+
+        # Load weights into the correctly-built model
+        if state_dict is not None:
+            self.model.load_state_dict(state_dict, strict=True)
+            logger.info(f"Loaded weights from {weights_path}")
+
         self.model.eval()
 
     @classmethod

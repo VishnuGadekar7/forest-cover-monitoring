@@ -10,15 +10,17 @@ export interface InferenceSettings {
   esa_offset_fix: boolean;
   enable_ndvi_veto: boolean;
   ndvi_threshold: number;
+  detect_snow_clouds: boolean;
   band_order: string;
 }
 
 export const defaultSettings: InferenceSettings = {
-  contrast_stretch: true,
+  contrast_stretch: false,
   percentile_2_98: true,
-  esa_offset_fix: false,
-  enable_ndvi_veto: true,
+  esa_offset_fix: true,
+  enable_ndvi_veto: false,
   ndvi_threshold: 0.25,
+  detect_snow_clouds: true,
   band_order: "RGBN",
 };
 
@@ -46,13 +48,13 @@ export default function AdvancedSettings({ settings, setSettings }: AdvancedSett
     setSettings((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const handleChange = (key: keyof InferenceSettings, value: string | number) => {
+  const handleChange = (key: keyof InferenceSettings, value: string | number | boolean) => {
     setSettings((prev) => ({ ...prev, [key]: value }));
   };
 
   return (
     <>
-	{/* ── Minimal Inline Modal Trigger ── */}
+      {/* ── Minimal Inline Modal Trigger ── */}
       <button
         type="button"
         onClick={() => setIsOpen(true)}
@@ -134,7 +136,7 @@ export default function AdvancedSettings({ settings, setSettings }: AdvancedSett
 
                 <div className="h-px w-full bg-slate-800/80" />
 
-                {/* Post-Processing Filters */}
+                {/* Spectral Veto Logic */}
                 <div className="space-y-4">
                   <h4 className="text-[11px] font-bold text-slate-500 uppercase tracking-widest mb-4">Spectral Veto Logic</h4>
                   
@@ -167,6 +169,21 @@ export default function AdvancedSettings({ settings, setSettings }: AdvancedSett
                       </div>
                     </div>
                   )}
+                </div>
+
+                <div className="h-px w-full bg-slate-800/80" />
+
+                {/* Multi-Class Extraction (NEW) */}
+                <div className="space-y-4">
+                  <h4 className="text-[11px] font-bold text-slate-500 uppercase tracking-widest mb-4">Multi-Class Extraction</h4>
+                  
+                  <label className="flex items-center justify-between cursor-pointer group">
+                    <div className="flex flex-col">
+                      <span className="text-sm font-medium text-slate-200 group-hover:text-cyan-400 transition-colors">Snow, Water & Cloud Masking</span>
+                      <span className="text-[13px] text-slate-500 mt-0.5">Apply NDWI and brightness physics to map non-forest elements</span>
+                    </div>
+                    <input type="checkbox" checked={settings.detect_snow_clouds} onChange={() => handleToggle('detect_snow_clouds')} className="toggle-checkbox" />
+                  </label>
                 </div>
 
                 <div className="h-px w-full bg-slate-800/80" />

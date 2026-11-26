@@ -6,7 +6,7 @@ class STACQueryRequest(BaseModel):
     date_t1: str = Field(..., description="Start date/time for T1 (e.g. '2023-01-01T00:00:00Z' or '2023-01-01/2023-01-31')")
     date_t2: str = Field(..., description="Start date/time for T2 (e.g. '2023-12-01T00:00:00Z' or '2023-12-01/2023-12-31')")
     max_cloud_cover: int = Field(10, description="Maximum cloud cover percentage")
-    model_name: str = Field("attention_unet", description="Model architecture to use (attention_unet, resnet_unet, transnet)")
+    model_name: str = Field("attention_unet", description="Model architecture to use (attention_unet, resnet_unet, unet, unetpp, unetpp_attn, transnet, trans_unet, transunetpp)")
 
     contrast_stretch: bool = Field(
         default=True, 
@@ -31,6 +31,10 @@ class STACQueryRequest(BaseModel):
     band_order: str = Field(
         default="RGBN", 
         description="The multi-spectral layer sequence of the target sensor (e.g., 'RGBN', 'NRGB')."
+    )
+    detect_snow_clouds: bool = Field(
+        default=False, 
+        description="Toggle the snow/cloud detection"
     )
 
     model_config = {
