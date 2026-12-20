@@ -19,7 +19,7 @@ export default function ResultsClient() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const targetId = searchParams.get("id"); // Get ID from URL e.g. /results?id=abc123xyz
-  
+
   const [result, setResult] = useState<ChangeDetectionResult | null>(null);
 
   // Download Menu State
@@ -30,7 +30,7 @@ export default function ResultsClient() {
     // Read the array from local storage
     const savedHistory = localStorage.getItem("prediction_history");
     const history = savedHistory ? JSON.parse(savedHistory) : [];
-    
+
     if (history.length > 0) {
       if (targetId) {
         // Find the specific result the user clicked on
@@ -50,7 +50,7 @@ export default function ResultsClient() {
       // Standard frontend PNG download
       const link = document.createElement("a");
       link.href = assetUrl(result.change_map_url);
-	    link.target = '_blank';
+      link.target = '_blank';
       link.download = `change_map_${result.id}.png`;
       document.body.appendChild(link);
       link.click();
@@ -58,17 +58,17 @@ export default function ResultsClient() {
     } else {
       // TIF Download: Hit the backend API to generate the GeoTIFF
       try {
-        const blob = await exportChangeMapTif(result.id, 4326);
-        
+        const blob = await exportChangeMapTif(result.id);
+
         // Create a temporary object URL to trigger the browser download
         const url = window.URL.createObjectURL(blob);
         const link = document.createElement("a");
         link.href = url;
         link.download = `change_map_${result.id}.tif`;
-        
+
         document.body.appendChild(link);
         link.click();
-        
+
         // Cleanup the DOM and memory
         document.body.removeChild(link);
         window.URL.revokeObjectURL(url);
@@ -76,7 +76,7 @@ export default function ResultsClient() {
         console.error("Failed to export TIF:", error);
         alert("Failed to generate TIF export. Check backend logs.");
       }
-    }     
+    }
     setIsDownloadOpen(false);
   };
 
@@ -99,7 +99,8 @@ export default function ResultsClient() {
     );
   }
 
-  const lossColor = result.percentage_change < 0 ? "red" : "green";
+  // Determine if this result came from the multi-class (snow/cloud) pipeline
+  const isMultiClass = result?.change_map_url?.includes("hybrid") || (result as any)?.detect_snow_clouds === true;
 
   return (
     <div className="min-h-screen bg-[#0a0f1a] relative">
@@ -109,13 +110,13 @@ export default function ResultsClient() {
       {isDownloadOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm px-4">
           <div className="glass-card w-full max-w-md p-6 relative animate-in fade-in zoom-in-95 duration-200">
-            <button 
+            <button
               onClick={() => setIsDownloadOpen(false)}
               className="absolute top-4 right-4 text-slate-400 hover:text-white transition-colors"
             >
               <X className="w-5 h-5" />
             </button>
-            
+
             <h3 className="text-xl font-bold text-white mb-1">Export Results</h3>
             <p className="text-sm text-slate-400 mb-6">Configure your output map parameters.</p>
 
@@ -126,21 +127,19 @@ export default function ResultsClient() {
                 <div className="grid grid-cols-2 gap-3">
                   <button
                     onClick={() => setDownloadFormat("png")}
-                    className={`py-2 px-4 rounded-lg border text-sm font-medium transition-all ${
-                      downloadFormat === "png" 
-                      ? "bg-blue-600/20 border-blue-500 text-blue-400" 
-                      : "bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-slate-800"
-                    }`}
+                    className={`py-2 px-4 rounded-lg border text-sm font-medium transition-all ${downloadFormat === "png"
+                        ? "bg-blue-600/20 border-blue-500 text-blue-400"
+                        : "bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-slate-800"
+                      }`}
                   >
                     PNG (Standard)
                   </button>
                   <button
                     onClick={() => setDownloadFormat("tif")}
-                    className={`py-2 px-4 rounded-lg border text-sm font-medium transition-all ${
-                      downloadFormat === "tif" 
-                      ? "bg-blue-600/20 border-blue-500 text-blue-400" 
-                      : "bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-slate-800"
-                    }`}
+                    className={`py-2 px-4 rounded-lg border text-sm font-medium transition-all ${downloadFormat === "tif"
+                        ? "bg-blue-600/20 border-blue-500 text-blue-400"
+                        : "bg-slate-800/50 border-slate-700 text-slate-400 hover:bg-slate-800"
+                      }`}
                   >
                     TIF (Geospatial)
                   </button>
@@ -150,18 +149,20 @@ export default function ResultsClient() {
               {/* Locked Geospatial Options */}
               <div className="bg-slate-900/50 rounded-lg p-4 border border-slate-800 space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm text-slate-300">Coordinate Reference System</span>
-                  <span className="text-xs font-mono bg-slate-800 px-2 py-1 rounded text-slate-400">EPSG:4326</span>
-                </div>
-                <div className="flex items-center justify-between">
                   <span className="text-sm text-slate-300">Resolution</span>
                   <span className="text-xs font-mono bg-slate-800 px-2 py-1 rounded text-slate-400">Original Dimensions</span>
                 </div>
                 {downloadFormat === "tif" && (
-                  <div className="flex items-center justify-between animate-in fade-in slide-in-from-top-2">
-                    <span className="text-sm text-slate-300">Data Type</span>
-                    <span className="text-xs font-mono bg-blue-900/30 text-blue-400 border border-blue-800 px-2 py-1 rounded">16-bit Integer</span>
-                  </div>
+                  <>
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Coordinate Reference System</span>
+                      <span className="text-xs font-mono bg-slate-800 px-2 py-1 rounded text-slate-400">Original CRS</span>
+                    </div>
+                    <div className="flex items-center justify-between animate-in fade-in slide-in-from-top-2">
+                      <span className="text-sm text-slate-300">Data Type</span>
+                      <span className="text-xs font-mono bg-blue-900/30 text-blue-400 border border-blue-800 px-2 py-1 rounded">8-bit Integer (uint8)</span>
+                    </div>
+                  </>
                 )}
               </div>
 
@@ -178,15 +179,17 @@ export default function ResultsClient() {
       )}
 
       <main className="pt-24 pb-16 px-4 max-w-6xl mx-auto">
+        {/* Back Button */}
+        <button
+          onClick={() => router.back()}
+          className="flex items-center gap-2 mb-8 px-4 py-2 rounded-lg bg-slate-800/50 border border-slate-700 text-slate-400 hover:bg-slate-800 hover:text-slate-200 transition-all font-semibold text-sm"
+        >
+          ← Back
+        </button>
+
         {/* Header */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-10 fade-in-up">
           <div>
-            <button
-              onClick={() => router.push("/upload")}
-              className="flex items-center gap-1.5 text-xs text-slate-500 hover:text-slate-300 transition-colors mb-3"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" /> Back to Upload
-            </button>
             <h1 className="text-3xl font-bold gradient-text">Change Detection Report</h1>
             <p className="text-slate-500 text-sm mt-1">
               Deep learning segmentation · Temporal pixel-wise comparison
@@ -199,7 +202,7 @@ export default function ResultsClient() {
             </span>
             <span className="text-slate-500 text-sm">net change</span>
             {/* Download Button */}
-            <button 
+            <button
               onClick={() => setIsDownloadOpen(true)}
               className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sm text-slate-200 transition-colors ml-4"
             >
@@ -300,20 +303,94 @@ export default function ResultsClient() {
           ))}
         </div>
 
-        {/* ── Change colour legend ─────────────────────────────────────────── */}
+        {/* ── Dynamic Change Colour Legend ─────────────────────────────────── */}
         <div className="glass-card p-5 mb-8 fade-in-up">
           <h3 className="text-sm font-semibold text-slate-300 mb-4 flex items-center gap-2">
-            <Map className="w-4 h-4 text-blue-400" /> Change Map Legend
+            <Map className="w-4 h-4 text-blue-400" /> 
+            {isMultiClass ? "Multi-Class Legend" : "Change Map Legend"}
           </h3>
           <div className="flex flex-wrap gap-6 text-sm">
-            {[
-              { color: "bg-red-500", label: "Forest Loss", desc: "Was forest in T₁, non-forest in T₂" },
-              { color: "bg-green-500", label: "Forest Gain", desc: "Was non-forest in T₁, forest in T₂" },
-              { color: "bg-white", label: "Stable Forest", desc: "Forest in both T₁ and T₂" },
-              { color: "bg-slate-900 border border-slate-700", label: "Non-Forest", desc: "Non-forest in both epochs" },
-            ].map(({ color, label, desc }) => (
+{(isMultiClass
+  ? [
+      // ══════════════════════════════════════════════════════════
+      // MULTI-CLASS MODE LEGEND
+      // ══════════════════════════════════════════════════════════
+      { 
+        color: "bg-red-500", 
+        label: "Forest Loss", 
+        desc: "Deforestation detected",
+        icon: "▼"
+      },
+      { 
+        color: "bg-green-500", 
+        label: "Forest Gain", 
+        desc: "New vegetation detected",
+        icon: "▲"
+      },
+      { 
+        color: "bg-white border-2 border-slate-300", 
+        label: "Stable Forest", 
+        desc: "Persistent forest canopy",
+        icon: "■"
+      },
+      { 
+        color: "bg-blue-500", 
+        label: "Water", 
+        desc: "Persistent water bodies",
+        icon: "~"
+      },
+      { 
+        color: "bg-cyan-400", 
+        label: "Snow & Ice", 
+        desc: "Persistent snow cover",
+        icon: "❄"
+      },
+      { 
+        color: "bg-orange-500", 
+        label: "Clouds", 
+        desc: "Obscured by clouds",
+        icon: "☁"
+      },
+      { 
+        color: "bg-black border border-slate-600", 
+        label: "Bare Ground", 
+        desc: "Non-forest areas (urban/soil)",
+        icon: "□"
+      },
+    ]
+  : [
+      // ══════════════════════════════════════════════════════════
+      // BINARY MODE LEGEND
+      // ══════════════════════════════════════════════════════════
+      { 
+        color: "bg-red-500", 
+        label: "Forest Loss", 
+        desc: "Was forest in T₁, non-forest in T₂",
+        icon: "▼"
+      },
+      { 
+        color: "bg-green-500", 
+        label: "Forest Gain", 
+        desc: "Was non-forest in T₁, forest in T₂",
+        icon: "▲"
+      },
+      { 
+        color: "bg-white border-2 border-slate-300", 
+        label: "Stable Forest", 
+        desc: "Forest in both T₁ and T₂",
+        icon: "■"
+      },
+      { 
+        color: "bg-black border border-slate-600", 
+        label: "Non-Forest", 
+        desc: "Non-forest in both epochs",
+        icon: "□"
+      },
+    ]
+            ).map(({ color, label, desc }) => (
               <div key={label} className="flex items-start gap-3">
-                <span className={`w-5 h-5 rounded mt-0.5 shrink-0 ${color}`} />
+                {/* Ensure Tailwind compiles these custom hex colors by keeping them written out inside the array above */}
+                <span className={`w-5 h-5 rounded mt-0.5 shrink-0 shadow-sm ${color}`} />
                 <div>
                   <p className="font-medium text-slate-200">{label}</p>
                   <p className="text-xs text-slate-500">{desc}</p>

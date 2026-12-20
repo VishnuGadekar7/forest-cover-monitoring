@@ -2,7 +2,7 @@
 Inference Service
 ==================
 Wraps the loaded model and exposes a single predict() method that
-accepts a PIL Image and returns a binary numpy mask.
+accepts a PIL Image and returns a binary or categorical numpy mask.
 
 Design:
   - Stateless: no instance variables mutate after construction.
@@ -16,235 +16,489 @@ import torch
 from PIL import Image
 import tensorflow as tf
 import torch.nn.functional as F
-
 from typing import Union
 
 from app.services.model_loader import ModelLoader
-#from app.utils.image_preprocessing import preprocess, postprocess_mask
-
 
 class InferenceService:
-    """
-    Runs semantic segmentation inference using one of the available models.
-    """
+    """Runs semantic segmentation inference using one of the available models."""
 
     def __init__(self, model_name: str = "attention_unet", threshold: float = 0.5):
-        """
-        Args:
-            model_name: Name of the model to use (attention_unet, resnet_unet, transnet).
-            threshold: Sigmoid output threshold for forest classification.
-        """
         self.threshold = threshold
         loader = ModelLoader.get_model(model_name)
         self.model = loader.model
         self.device = loader.device
         self.is_keras = getattr(loader, "is_keras", False)
-        # Pre-compile the graph with XLA once during startup
-        # reduce_retracing=True prevents memory leaks from repeated compiles
-        self._compiled_predict = tf.function(
-            self.model, 
-            jit_compile=True, 
-            reduce_retracing=True
-        )
+        self.expected_in_ch = getattr(loader, "expected_in_ch", 4)
+        
+        if self.is_keras:
+            # Pre-compile the graph with XLA once during startup
+            self._compiled_predict = tf.function(
+                self.model, 
+                jit_compile=True, 
+                reduce_retracing=True
+            )
 
-    def predict(self, image_data: Union[Image.Image, np.ndarray]) -> np.ndarray:
-        """
-        Run segmentation inference. Accepts PIL Image (RGB) or Numpy Array (H, W, C).
-        Automatically routes to PyTorch or Keras depending on the model.
-        """
+    def predict(self, image_data: Union[Image.Image, np.ndarray], **kwargs) -> np.ndarray:
         if isinstance(image_data, Image.Image):
             image_data = np.array(image_data)
-            
         if self.is_keras:
-            return self._predict_keras(image_data)
-        return self._predict_pytorch(image_data)
+            return self._predict_keras(image_data, **kwargs)
+        return self._predict_pytorch(image_data, **kwargs)
 
-    def _predict_keras(self, arr: np.ndarray) -> np.ndarray:
-        original_h, original_w = arr.shape[:2]
-
-        # Resize if not already 512x512
-        if arr.shape[0] != 512 or arr.shape[1] != 512:
-            arr_resized = tf.image.resize(arr, [512, 512])
-        else:
-            arr_resized = tf.cast(arr, tf.float32)
-
-        # Radiometric Translation & Normalization
-        # Use a strict check: if raw array max is <= 255, it's a PNG/JPG
-        if tf.reduce_max(arr_resized) <= 255.0:
-            arr_norm = arr_resized / 255.0
-            
-            red = arr_norm[..., 0:1]
-            green = arr_norm[..., 1:2]
-            blue = arr_norm[..., 2:3]
-            
-            # Synthesize Fake NIR with Blue Penalty
-            exg = (2.0 * green) - red - (blue * 2.0)
-            fake_nir = tf.clip_by_value(green + exg, 0.0, 1.0)
-            
-            # Darken to simulate satellite reflectance
-            red = red * 0.35
-            green = green * 0.35
-            blue = blue * 0.5
-            
-            input_tensor = tf.concat([red, green, blue, fake_nir], axis=-1)
-        else:
-            # 16-bit GeoTIFF Base Normalization
-            arr_norm = tf.clip_by_value(arr_resized, 0.0, 10000.0) / 10000.0
-            
-            # ESA OFFSET APPLIED
-            input_tensor = tf.clip_by_value(arr_norm - 0.1, 0.0, 1.0)
-
-        # Add the Batch Dimension -> (1, 512, 512, 4)
-        input_tensor = tf.expand_dims(input_tensor, axis=0) 
-
-        # Forward pass via XLA-compiled function
-        probs = self._compiled_predict(input_tensor, training=False)
+    def colorize_mask(self, mask_array: np.ndarray) -> np.ndarray:
+        """
+        Converts a categorical mask (0..4) into an RGB image array.
         
-        # Create initial 512x512 binary mask
+        Color Schema (RGB):
+        -------------------
+        0: Bare Ground → [0, 0, 0]       (black)
+        1: Forest      → [34, 197, 94]   (green-500)
+        2: Snow & Ice  → [34, 211, 238]  (cyan-400)
+        3: Clouds      → [249, 115, 22]  (orange-500)
+        4: Water       → [59, 130, 246]  (blue-500)
+        """
+        h, w = mask_array.shape
+        color_mask = np.zeros((h, w, 3), dtype=np.uint8)
+        
+        color_mask[mask_array == 1] = [34, 197, 94]   # Forest (green-500)
+        color_mask[mask_array == 2] = [34, 211, 238]  # Snow & Ice (cyan-400)
+        color_mask[mask_array == 3] = [249, 115, 22]  # Clouds (orange-500)
+        color_mask[mask_array == 4] = [59, 130, 246]  # Water (blue-500)
+        
+        return color_mask
+
+    def _predict_keras(
+        self,
+        arr: np.ndarray,
+        contrast_stretch: bool = False,
+        percentile_2_98: bool = False,
+        esa_offset_fix: bool = False,
+        enable_ndvi_veto: bool = True,
+        ndvi_threshold: float = 0.25,
+        detect_snow_clouds: bool = False,
+        band_order: str = "RGBN",
+        region_profile: str = "india"
+    ) -> np.ndarray:
+        arr = arr.astype(np.float32)
+        if arr.ndim != 3:
+            raise ValueError(f"Expected a 3D spectral matrix stack, but received shape: {arr.shape}")
+        
+        if arr.shape[0] < arr.shape[1] and arr.shape[0] < arr.shape[2]:
+            arr = np.transpose(arr, (1, 2, 0))
+
+        original_h, original_w = arr.shape[:2]
+        is_padded = original_h < 512 or original_w < 512
+        num_channels = arr.shape[-1]
+
+        tensor = tf.convert_to_tensor(arr, dtype=tf.float32)
+        if original_h != 512 or original_w != 512:
+            tensor = tf.image.resize(tensor, [512, 512], method='bilinear')
+
+        raw_max = tf.reduce_max(tensor).numpy()
+        
+        # ════════════════════════════════════════════════════════════════
+        # STEP 1: NORMALIZE TO REFLECTANCE
+        # ════════════════════════════════════════════════════════════════
+        if raw_max <= 2.0:
+            tensor_reflectance = tensor
+        elif raw_max <= 255.0:
+            tensor_reflectance = tensor / 255.0
+        else:
+            tensor_reflectance = tf.clip_by_value(tensor, 0.0, 10000.0) / 10000.0
+            if esa_offset_fix:
+                tensor_reflectance = tf.clip_by_value(tensor_reflectance - 0.1, 0.0, 1.0)
+        
+        # ════════════════════════════════════════════════════════════════
+        # STEP 2: APPLY CONTRAST STRETCH FOR MODEL INPUT ONLY
+        # ════════════════════════════════════════════════════════════════
+        if contrast_stretch and percentile_2_98:
+            channels = []
+            for c in range(num_channels):
+                channel_data = tensor_reflectance[..., c]
+                flat_channel = tf.reshape(channel_data, [-1])
+                total_pixels = tf.cast(tf.shape(flat_channel)[0], tf.float32)
+                sorted_ch = tf.sort(flat_channel, direction='ASCENDING')
+                p2_idx = tf.cast(tf.math.round(total_pixels * 0.02), tf.int32)
+                p98_idx = tf.cast(tf.math.round(total_pixels * 0.98), tf.int32)
+                p2 = sorted_ch[p2_idx]
+                p98 = sorted_ch[p98_idx]
+                stretched = tf.clip_by_value((channel_data - p2) / (p98 - p2 + 1e-8), 0.0, 1.0)
+                channels.append(tf.expand_dims(stretched, axis=-1))
+            tensor_for_model = tf.concat(channels, axis=-1)
+        else:
+            tensor_for_model = tensor_reflectance
+
+        # ════════════════════════════════════════════════════════════════
+        # STEP 3: EXTRACT BANDS (USE REFLECTANCE FOR SPECTRAL INDICES)
+        # ════════════════════════════════════════════════════════════════
+        if raw_max <= 255.0 and raw_max > 2.0:
+            red_b, green_b, blue_b = tensor_reflectance[..., 0:1], tensor_reflectance[..., 1:2], tensor_reflectance[..., 2:3]
+            exg = (2.0 * green_b) - red_b - (blue_b * 2.0)
+            nir_b = tf.clip_by_value(green_b + exg, 0.0, 1.0)
+            swir_b = None
+        else:
+            swir_b = tensor_reflectance[..., 4:5] if num_channels >= 5 else None
+            if band_order == "RGBN":
+                red_b, green_b, blue_b, nir_b = tensor_reflectance[..., 0:1], tensor_reflectance[..., 1:2], tensor_reflectance[..., 2:3], tensor_reflectance[..., 3:4]
+            elif band_order == "NRGB":
+                nir_b, red_b, green_b, blue_b = tensor_reflectance[..., 0:1], tensor_reflectance[..., 1:2], tensor_reflectance[..., 2:3], tensor_reflectance[..., 3:4]
+            else:
+                blue_b, green_b, red_b, nir_b = tensor_reflectance[..., 0:1], tensor_reflectance[..., 1:2], tensor_reflectance[..., 2:3], tensor_reflectance[..., 3:4]
+
+        # ════════════════════════════════════════════════════════════════
+        # STEP 4: MODEL INFERENCE (USE CONTRAST-STRETCHED DATA)
+        # ════════════════════════════════════════════════════════════════
+        if raw_max <= 255.0 and raw_max > 2.0:
+            red_m, green_m, blue_m = tensor_for_model[..., 0:1], tensor_for_model[..., 1:2], tensor_for_model[..., 2:3]
+            exg_m = (2.0 * green_m) - red_m - (blue_m * 2.0)
+            nir_m = tf.clip_by_value(green_m + exg_m, 0.0, 1.0)
+            model_input = tf.concat([red_m, green_m, blue_m, nir_m], axis=-1)
+        else:
+            if band_order == "RGBN":
+                model_input = tf.concat([
+                    tensor_for_model[..., 0:1],  # R
+                    tensor_for_model[..., 1:2],  # G
+                    tensor_for_model[..., 2:3],  # B
+                    tensor_for_model[..., 3:4]   # N
+                ], axis=-1)
+            elif band_order == "NRGB":
+                model_input = tf.concat([
+                    tensor_for_model[..., 1:2],  # R
+                    tensor_for_model[..., 2:3],  # G
+                    tensor_for_model[..., 3:4],  # B
+                    tensor_for_model[..., 0:1]   # N
+                ], axis=-1)
+            else:
+                model_input = tf.concat([
+                    tensor_for_model[..., 2:3],  # R
+                    tensor_for_model[..., 1:2],  # G
+                    tensor_for_model[..., 0:1],  # B
+                    tensor_for_model[..., 3:4]   # N
+                ], axis=-1)
+        
+        input_tensor = tf.expand_dims(model_input, axis=0)
+        probs = self._compiled_predict(input_tensor, training=False)
         mask_512 = tf.cast(probs > self.threshold, tf.float32)
 
-        # THE NDVI VETO (Pure TensorFlow)
-        # Keras is Channel-Last! Red is index 0, NIR is index 3.
-        red_band = input_tensor[..., 0:1]
-        nir_band = input_tensor[..., 3:4]
+        # NDVI veto (use reflectance values)
+        if enable_ndvi_veto:
+            ndvi = (nir_b - red_b) / (nir_b + red_b + 1e-8)
+            mask_512 = tf.where(
+                tf.logical_and(mask_512 == 1.0, tf.expand_dims(ndvi, axis=0) < ndvi_threshold),
+                tf.zeros_like(mask_512),
+                mask_512
+            )
+            
+        # ════════════════════════════════════════════════════════════════
+        # STEP 5: MULTI-CLASS DETECTION (USE REFLECTANCE VALUES)
+        # ════════════════════════════════════════════════════════════════
+        if detect_snow_clouds:
+            # ═══════════════════════════════════════════════════════════
+            # PRE-COMPUTE SPECTRAL INDICES
+            # ═══════════════════════════════════════════════════════════
+            brightness = (red_b + green_b + blue_b) / 3.0
+            ndwi = (green_b - nir_b) / (green_b + nir_b + 1e-8)
+            
+            if swir_b is not None:
+                mndwi = (green_b - swir_b) / (green_b + swir_b + 1e-8)
+                ndsi = (green_b - swir_b) / (green_b + swir_b + 1e-8)
+            else:
+                mndwi = ndwi
+                ndsi = None
+            
+            # ═══════════════════════════════════════════════════════════
+            # 1. BULLETPROOF WATER DETECTION
+            # Physics: Water absorbs light + absorbs NIR + NOT RED DOMINANT
+            # ═══════════════════════════════════════════════════════════
+            # THE FIX: Spectral Shape Rejector (Dirt/Rock is Red-dominant)
+            is_water_color = tf.logical_or(green_b > red_b, blue_b > red_b)
+            
+            if region_profile == "india":
+                is_wet_ndwi = ndwi > 0.15
+                is_wet_mndwi = (mndwi > 0.25) if swir_b is not None else tf.constant(False)
+                is_wet = tf.logical_or(is_wet_ndwi, is_wet_mndwi)
+                
+                is_dark = brightness < 0.30
+                absorbs_nir = nir_b < 0.20
+                
+                water_candidate = tf.logical_and(tf.logical_and(is_wet, is_dark), absorbs_nir)
+                water_mask = tf.logical_and(water_candidate, is_water_color)
+            else:
+                water_candidate = tf.logical_and(
+                    tf.logical_and(ndwi > 0.25, nir_b < 0.15),
+                    brightness < 0.35
+                )
+                water_mask = tf.logical_and(water_candidate, is_water_color)
+            
+            # ═══════════════════════════════════════════════════════════
+            # 2. BULLETPROOF SNOW DETECTION
+            # ═══════════════════════════════════════════════════════════
+            if swir_b is not None:
+                if region_profile == "india":
+                    is_snowy_index = ndsi > 0.30
+                    is_bright_enough = brightness > 0.40
+                    reflects_nir = nir_b > 0.20
+                    
+                    snow_candidate = tf.logical_and(
+                        tf.logical_and(is_snowy_index, is_bright_enough),
+                        reflects_nir
+                    )
+                    snow_mask = tf.logical_and(snow_candidate, tf.logical_not(water_mask))
+                else:
+                    snow_mask = tf.logical_and(
+                        tf.logical_and(ndsi > 0.40, brightness > 0.50),
+                        nir_b > 0.25
+                    )
+            else:
+                nir_red_ratio = nir_b / (red_b + 1e-8)
+                snow_candidate = tf.logical_and(
+                    tf.logical_and(nir_red_ratio > 0.85, brightness > 0.45),
+                    ndwi < 0.10
+                )
+                snow_mask = tf.logical_and(snow_candidate, tf.logical_not(water_mask))
+            
+            # ═══════════════════════════════════════════════════════════
+            # 3. BULLETPROOF CLOUD DETECTION
+            # ═══════════════════════════════════════════════════════════
+            max_rgb = tf.maximum(tf.maximum(red_b, green_b), blue_b)
+            min_rgb = tf.minimum(tf.minimum(red_b, green_b), blue_b)
+            rgb_uniformity = max_rgb - min_rgb
+            
+            if region_profile == "india":
+                is_thick_cloud = tf.logical_and(brightness > 0.45, rgb_uniformity < 0.08)
+                is_thin_cloud = tf.logical_and(
+                    tf.logical_and(brightness > 0.35, rgb_uniformity < 0.04),
+                    nir_b > 0.40
+                )
+                
+                cloud_candidate = tf.logical_or(is_thick_cloud, is_thin_cloud)
+                cloud_mask = tf.logical_and(
+                    cloud_candidate,
+                    tf.logical_and(
+                        tf.logical_not(snow_mask),
+                        tf.logical_not(water_mask)
+                    )
+                )
+            else:
+                cloud_candidate = tf.logical_and(brightness > 0.50, rgb_uniformity < 0.08)
+                cloud_mask = tf.logical_and(
+                    cloud_candidate,
+                    tf.logical_and(tf.logical_not(snow_mask), tf.logical_not(water_mask))
+                )
+            
+            # ═══════════════════════════════════════════════════════════
+            # CLASS HIERARCHY APPLICATION
+            # ═══════════════════════════════════════════════════════════
+            final_mask = tf.where(mask_512 == 1.0, 1.0, tf.zeros_like(mask_512))
+            final_mask = tf.where(tf.expand_dims(water_mask, axis=0), 4.0, final_mask)
+            final_mask = tf.where(tf.expand_dims(snow_mask, axis=0), 2.0, final_mask)
+            final_mask = tf.where(tf.expand_dims(cloud_mask, axis=0), 3.0, final_mask)
+        else:
+            final_mask = mask_512
         
-        # Calculate NDVI 
-        ndvi = (nir_band - red_band) / (nir_band + red_band + 1e-8)
+        # Resize back
+        if is_padded:
+            mask_np = tf.squeeze(final_mask[0, :original_h, :original_w, :]).numpy().astype(np.uint8)
+        else:
+            if original_h != 512 or original_w != 512:
+                final_mask = tf.image.resize(final_mask, [original_h, original_w], method='nearest')
+            mask_np = tf.squeeze(final_mask).numpy().astype(np.uint8)
         
-        # Apply Veto: If mask is 1 AND ndvi is < 0.25, force it to 0. 
-        veto_condition = tf.logical_and(mask_512 == 1.0, ndvi < 0.25)
-        mask_512_cleaned = tf.where(veto_condition, tf.zeros_like(mask_512), mask_512)
-
-        # Resize the CLEANED map back to original dimensions
-        mask_resized = tf.image.resize(
-            mask_512_cleaned, 
-            [original_h, original_w], 
-            method=tf.image.ResizeMethod.NEAREST_NEIGHBOR
-        )
-
-        # Clean up dims and convert back to numpy
-        mask_np = tf.squeeze(mask_resized).numpy().astype(np.uint8)
-
         return mask_np
 
-    # def _predict_keras(self, image_array: np.ndarray) -> np.ndarray:
-    #     """Keras (.h5) inference pipeline for multispectral numpy arrays."""
-    #     original_h, original_w = image_array.shape[:2]
-
-    # 	# Prepare the tensor as we did before
-    #     input_tensor = tf.convert_to_tensor(image_array, dtype=tf.float32)
-        
-    #     # Resize to 512x512 using TensorFlow (safely handles 4 channels)
-    #     resized_tensor = tf.image.resize(image_array, [512, 512])
-    #     arr = resized_tensor.numpy().astype(np.float32)
-
-    #     # Normalize the array. 
-    #     # Note: If your raw Sentinel-2 data values go up to 10,000, change 255.0 to 10000.0
-    #     max_val = 255.0 if np.max(arr) <= 255.0 else 10000.0
-    #     arr = arr / max_val
-        
-    #     # Add batch dimension: (1, 512, 512, 4)
-    #     arr = np.expand_dims(arr, axis=0)  
-
-    #     # Forward pass
-    #     probs = self.model.predict(arr, verbose=0)
-    #     probs = np.squeeze(probs)  # Extract (512, 512)
-
-    #     # Thresholding
-    #     binary = (probs > self.threshold).astype(np.uint8)
-
-    #     # Resize the 512x512 binary mask back to the original image dimensions
-    #     binary_tensor = tf.expand_dims(binary, axis=-1) # Add channel dim for tf.image
-    #     restored_tensor = tf.image.resize(
-    #         binary_tensor, 
-    #         [original_h, original_w], 
-    #         method=tf.image.ResizeMethod.NEAREST_NEIGHBOR
-    #     )
-        
-    #     return restored_tensor.numpy().squeeze().astype(np.uint8)
-
     @torch.no_grad()
-    def _predict_pytorch(self, image_array: np.ndarray) -> np.ndarray:
-        """PyTorch (.pth) inference pipeline for 4-channel numpy arrays."""
-        original_h, original_w = image_array.shape[:2]
-
-        # Step 1: Convert to Tensor and fix dimensions (HWC -> CHW)
-        # image_array is (H, W, 4), PyTorch needs (4, H, W)
-        # FIX: Cast the uint16 Sentinel-2 array to float32 before PyTorch touches it
+    def _predict_pytorch(
+        self,
+        image_array: np.ndarray,
+        contrast_stretch: bool = False,
+        percentile_2_98: bool = False,
+        esa_offset_fix: bool = False,
+        enable_ndvi_veto: bool = True,
+        ndvi_threshold: float = 0.25,
+        detect_snow_clouds: bool = False,
+        band_order: str = "RGBN",
+        region_profile: str = "india"
+    ) -> np.ndarray:
         image_array = image_array.astype(np.float32)
-        tensor = torch.from_numpy(image_array).float()
-        tensor = tensor.permute(2, 0, 1)
+        if image_array.ndim != 3:
+            raise ValueError(f"Expected a 3D spectral matrix stack, but received shape: {image_array.shape}")
 
-        # Step 2: Add batch dimension -> (1, 4, H, W)
-        tensor = tensor.unsqueeze(0)
+        if image_array.shape[0] < image_array.shape[1] and image_array.shape[0] < image_array.shape[2]:
+            image_array = np.transpose(image_array, (1, 2, 0))
 
-		# Step 3: Resize to 512x512 ONLY if necessary (Saves CPU time)
-        if original_h != 512 or original_w != 512:
-            tensor = F.interpolate(
-                tensor, 
-                size=(512, 512), 
-                mode='bilinear', 
-                align_corners=False
-            )
+        original_h, original_w = image_array.shape[:2]
+        is_padded = original_h < 512 or original_w < 512
 
-        # Step 4: Normalization & Distribution Shift
-        if tensor.max() <= 255.0:
-            # 1. Base normalization to 0.0 - 1.0
-            tensor = tensor / 255.0
-            
-            # Extract visible bands (Works with shape [C, H, W] or [B, C, H, W])
-            red = tensor[..., 0:1, :, :]
-            green = tensor[..., 1:2, :, :]
-            blue = tensor[..., 2:3, :, :]
-            
-            # 2. Synthesize Physical NIR (With aggressive Blue Penalty for Water)
-            # We multiply blue by 2.0. If the pixel is a river, the high blue value 
-            # will completely destroy the ExG score, dropping NIR to 0.
-            exg = (2.0 * green) - red - (blue * 2.0)
-            
-            # Create the Fake NIR and prevent negative numbers
-            fake_nir = torch.clamp(green + exg, min=0.0, max=1.0)
-            
-            # 3. Simulate Satellite Reflectance (Darken visible bands)
-            red = red * 0.35
-            green = green * 0.35
-            blue = blue * 0.5
-            
-            # 4. Re-stack the tensor with the synthesized NIR band
-            tensor = torch.cat([red, green, blue, fake_nir], dim=-3)
+        # ── Colab-parity preprocessing (model_testing_4.ipynb prep_tile) ──
+        # (H, W, C) reflectance*10000 -> (C, H, W) -> clip/1.5 + NDVI -> (5, H, W)
+        arr_chw = np.transpose(image_array, (2, 0, 1))
+        if arr_chw.shape[0] == 3:
+            # 3-band upload (no NIR): pad a zero NIR band so NDVI can be computed.
+            arr_chw = np.concatenate([arr_chw, np.zeros((1, *arr_chw.shape[1:]), dtype=arr_chw.dtype)], axis=0)
+        if arr_chw.shape[0] < 4:
+            raise ValueError(f"Expected at least 4 bands (R,G,B,NIR), got {arr_chw.shape[0]}")
+        img = np.clip(arr_chw[:4].astype(np.float32) / 10000.0, 0.0, 1.5) / 1.5  # (4,H,W) in [0,1]
+        red_np, nir_np = img[0], img[3]
+        ndvi_np = (nir_np - red_np) / (nir_np + red_np + 1e-6)
+        ndvi_np = (ndvi_np + 1.0) / 2.0
+        colab5 = np.concatenate([img, ndvi_np[None]], axis=0).astype(np.float32)  # (5,H,W)
+
+        # Select channels to match the model's trained input width.
+        expected = self.expected_in_ch
+        if expected == 5:
+            model_input_np = colab5  # unetpp_attn: R,G,B,NIR,NDVI
         else:
-            # raw_max = tensor.max()
+            model_input_np = colab5[:4]  # all other models: R,G,B,NIR
 
-            # Base Sentinel-2 Normalization (Clip glare to 10000)
-            tensor = torch.clamp(tensor, min=0.0, max=10000.0) / 10000.0
+        device = self.device
+        model = self.model
+        model.eval()
+
+        def _starts(n: int, win: int, stride: int) -> list:
+            if n <= win:
+                return [0]
+            s = list(range(0, n - win + 1, stride))
+            if s[-1] != n - win:
+                s.append(n - win)
+            return s
+
+        @torch.no_grad()
+        def predict_prob(x: np.ndarray) -> np.ndarray:
+            # x: (C, H, W) float32 -> (H, W) forest probability; sliding window + TTA.
+            C, H, W = x.shape
+            Hp, Wp = max(H, 512), max(W, 512)
+            if (Hp, Wp) != (H, W):
+                xp = np.zeros((C, Hp, Wp), np.float32)
+                xp[:, :H, :W] = x
+            else:
+                xp = x
+            acc = np.zeros((Hp, Wp), np.float32)
+            cnt = np.zeros((Hp, Wp), np.float32)
+            origins = [(y, xx) for y in _starts(Hp, 512, 384)
+                       for xx in _starts(Wp, 512, 384)]
+            for i in range(0, len(origins), 4):
+                chunk = origins[i:i + 4]
+                batch = torch.from_numpy(
+                    np.stack([xp[:, y:y + 512, xx:xx + 512] for y, xx in chunk])
+                ).to(device)
+                p = 0
+                for fl in [(), (3,), (2,), (2, 3)]:
+                    inp = torch.flip(batch, fl) if fl else batch
+                    out = model(inp)
+                    out = torch.sigmoid(out.float())
+                    p = p + (torch.flip(out, fl) if fl else out)
+                p = (p / 4.0)[:, 0].cpu().numpy()
+                for (y, xx), pi in zip(chunk, p):
+                    acc[y:y + 512, xx:xx + 512] += pi
+                    cnt[y:y + 512, xx:xx + 512] += 1
+            return (acc / np.maximum(cnt, 1))[:H, :W]
+
+        prob = predict_prob(model_input_np)
+        probs = torch.from_numpy(prob).unsqueeze(0).unsqueeze(0).to(device)  # (1,1,H,W)
+
+        # Reflectance bands (0-1) as torch tensors for spectral indices downstream.
+        red = torch.from_numpy(red_np).to(device)
+        green = torch.from_numpy(img[1]).to(device)
+        blue = torch.from_numpy(img[2]).to(device)
+        nir = torch.from_numpy(nir_np).to(device)
+        swir = None  # Colab 5-channel input (R,G,B,NIR,NDVI) has no SWIR band
+
+        # NDVI veto (use reflectance values)
+        if enable_ndvi_veto:
+            ndvi_t = torch.from_numpy(ndvi_np).unsqueeze(0).unsqueeze(0).to(device)
+            probs = torch.where(ndvi_t < ndvi_threshold, torch.zeros_like(probs), probs)
+
+        final_mask = torch.zeros_like(probs)
+        final_mask[probs > self.threshold] = 1.0
+
+        # ════════════════════════════════════════════════════════════════
+        # STEP 5: MULTI-CLASS DETECTION (USE REFLECTANCE VALUES)
+        # ════════════════════════════════════════════════════════════════
+        if detect_snow_clouds:
+            # ═══════════════════════════════════════════════════════════
+            # PRE-COMPUTE SPECTRAL INDICES
+            # ═══════════════════════════════════════════════════════════
+            brightness = (red + green + blue) / 3.0
+            ndwi = (green - nir) / (green + nir + 1e-8)
             
-            # ESA 2022 Offset Fix (Removes the +1000 artificial brightness)
-            # If the raw max exceeds 10000, it's a post-2022 image with the +1000 shift.
-            # if raw_max > 10000.0:
-            tensor = torch.clamp(tensor - 0.1, min=0.0, max=1.0)
+            if swir is not None:
+                mndwi = (green - swir) / (green + swir + 1e-8)
+                ndsi = (green - swir) / (green + swir + 1e-8)
+            else:
+                mndwi = ndwi
+                ndsi = None
+            
+            # ═══════════════════════════════════════════════════════════
+            # 1. BULLETPROOF WATER DETECTION
+            # Physics: Water absorbs light + absorbs NIR + NOT RED DOMINANT
+            # ═══════════════════════════════════════════════════════════
+            # THE FIX: Spectral Shape Rejector (Dirt/Rock is Red-dominant)
+            is_water_color = (green > red) | (blue > red)
+            
+            if region_profile == "india":
+                # Turbid Indian rivers need lower NDWI threshold
+                is_wet_ndwi = ndwi > 0.15
+                is_wet_mndwi = mndwi > 0.25 if swir is not None else torch.zeros_like(ndwi, dtype=torch.bool)
+                is_wet = is_wet_ndwi | is_wet_mndwi
+                
+                is_dark = brightness < 0.30
+                absorbs_nir = nir < 0.20
+                
+                # All conditions MUST be true (including color profile)
+                water_mask = is_wet & is_dark & absorbs_nir & is_water_color
+            else:
+                # Standard global water detection
+                water_mask = (ndwi > 0.25) & (nir < 0.15) & (brightness < 0.35) & is_water_color
+            
+            # ═══════════════════════════════════════════════════════════
+            # 2. BULLETPROOF SNOW DETECTION
+            # ═══════════════════════════════════════════════════════════
+            if swir is not None:
+                if region_profile == "india":
+                    is_snowy_index = ndsi > 0.30
+                    is_bright_enough = brightness > 0.40
+                    reflects_nir = nir > 0.20
+                    
+                    snow_candidate = is_snowy_index & is_bright_enough & reflects_nir
+                    snow_mask = snow_candidate & ~water_mask
+                else:
+                    snow_mask = (ndsi > 0.40) & (brightness > 0.50) & (nir > 0.25)
+            else:
+                nir_red_ratio = nir / (red + 1e-8)
+                snow_candidate = (nir_red_ratio > 0.85) & (brightness > 0.45) & (ndwi < 0.10)
+                snow_mask = snow_candidate & ~water_mask
+            
+            # ═══════════════════════════════════════════════════════════
+            # 3. BULLETPROOF CLOUD DETECTION
+            # ═══════════════════════════════════════════════════════════
+            max_rgb = torch.max(torch.max(red, green), blue)
+            min_rgb = torch.min(torch.min(red, green), blue)
+            rgb_uniformity = max_rgb - min_rgb
+            
+            if region_profile == "india":
+                is_thick_cloud = (brightness > 0.45) & (rgb_uniformity < 0.08)
+                is_thin_cloud = (brightness > 0.35) & (rgb_uniformity < 0.04) & (nir > 0.40)
+                
+                cloud_candidate = is_thick_cloud | is_thin_cloud
+                cloud_mask = cloud_candidate & ~snow_mask & ~water_mask
+            else:
+                cloud_candidate = (brightness > 0.50) & (rgb_uniformity < 0.08)
+                cloud_mask = cloud_candidate & ~snow_mask & ~water_mask
+            
+            # ═══════════════════════════════════════════════════════════
+            # CLASS HIERARCHY APPLICATION
+            # ═══════════════════════════════════════════════════════════
+            final_mask = torch.where(water_mask, torch.full_like(final_mask, 4.0), final_mask)
+            final_mask = torch.where(snow_mask, torch.full_like(final_mask, 2.0), final_mask)
+            final_mask = torch.where(cloud_mask, torch.full_like(final_mask, 3.0), final_mask)
 
-        # Move to execution device (CPU/GPU)
-        tensor = tensor.to(self.device)
-
-        # Step 5: Forward pass (no gradient computation)
-        raw_logits = self.model(tensor)  # Expected output: (1, 1, 512, 512)
-
-        # Step 6: Postprocess
-        # Apply Sigmoid to convert logits to probabilities [0, 1]
-        probs = torch.sigmoid(raw_logits)
-
-		# Resize back ONLY if necessary
-        if original_h != 512 or original_w != 512:
-            probs = F.interpolate(
-                probs, 
-                size=(original_h, original_w), 
-                mode='nearest'
-            )
-
-        # Apply threshold and convert to binary mask {0, 1}
-        binary_mask = (probs > self.threshold).byte()
-
-        # Move back to CPU, strip the batch/channel dimensions, and convert to numpy
-        mask_np = binary_mask.squeeze().cpu().numpy()
-
+        # Resize back to original dimensions
+        if is_padded:
+            mask_np = final_mask[:, :, :original_h, :original_w].squeeze().cpu().numpy().astype(np.uint8)
+        else:
+            if original_h != 512 or original_w != 512:
+                final_mask = F.interpolate(final_mask, size=(original_h, original_w), mode='nearest')
+            mask_np = final_mask.squeeze().cpu().numpy().astype(np.uint8)
+        
         return mask_np
