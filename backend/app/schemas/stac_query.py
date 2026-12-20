@@ -37,6 +37,10 @@ class STACQueryRequest(BaseModel):
         description="Toggle the snow/cloud detection"
     )
 
+    threshold: float = Field(
+        default=0.5,
+        description="Forest/non-forest classification probability cutoff (e.g., 0.5 standard, 0.65 stricter to reduce over-prediction).",
+    )
     model_config = {
         "protected_namespaces": ()
     }

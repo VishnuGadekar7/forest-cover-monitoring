@@ -330,101 +330,84 @@ class InferenceService:
         original_h, original_w = image_array.shape[:2]
         is_padded = original_h < 512 or original_w < 512
 
-        tensor = torch.from_numpy(image_array).permute(2, 0, 1).unsqueeze(0)
-        if original_h != 512 or original_w != 512:
-            tensor = F.interpolate(tensor, size=(512, 512), mode='bilinear', align_corners=False)
+        # ── Colab-parity preprocessing (model_testing_4.ipynb prep_tile) ──
+        # (H, W, C) reflectance*10000 -> (C, H, W) -> clip/1.5 + NDVI -> (5, H, W)
+        arr_chw = np.transpose(image_array, (2, 0, 1))
+        if arr_chw.shape[0] == 3:
+            # 3-band upload (no NIR): pad a zero NIR band so NDVI can be computed.
+            arr_chw = np.concatenate([arr_chw, np.zeros((1, *arr_chw.shape[1:]), dtype=arr_chw.dtype)], axis=0)
+        if arr_chw.shape[0] < 4:
+            raise ValueError(f"Expected at least 4 bands (R,G,B,NIR), got {arr_chw.shape[0]}")
+        img = np.clip(arr_chw[:4].astype(np.float32) / 10000.0, 0.0, 1.5) / 1.5  # (4,H,W) in [0,1]
+        red_np, nir_np = img[0], img[3]
+        ndvi_np = (nir_np - red_np) / (nir_np + red_np + 1e-6)
+        ndvi_np = (ndvi_np + 1.0) / 2.0
+        colab5 = np.concatenate([img, ndvi_np[None]], axis=0).astype(np.float32)  # (5,H,W)
 
-        raw_max = tensor.max().item()
-        
-        # ════════════════════════════════════════════════════════════════
-        # STEP 1: NORMALIZE TO REFLECTANCE (0-1 RANGE)
-        # ════════════════════════════════════════════════════════════════
-        if raw_max <= 2.0:
-            tensor_reflectance = tensor.clone()
-        elif raw_max <= 255.0:
-            tensor_reflectance = tensor / 255.0
+        # Select channels to match the model's trained input width.
+        expected = self.expected_in_ch
+        if expected == 5:
+            model_input_np = colab5  # unetpp_attn: R,G,B,NIR,NDVI
         else:
-            tensor_reflectance = torch.clamp(tensor, min=0.0, max=10000.0) / 10000.0
-            if esa_offset_fix:
-                tensor_reflectance = torch.clamp(tensor_reflectance - 0.1, min=0.0, max=1.0)
-        
-        # ════════════════════════════════════════════════════════════════
-        # STEP 2: APPLY CONTRAST STRETCH FOR MODEL INPUT ONLY
-        # ════════════════════════════════════════════════════════════════
-        if contrast_stretch and percentile_2_98:
-            tensor_for_model = tensor_reflectance.clone()
-            for c in range(tensor_for_model.shape[1]):
-                ch = tensor_for_model[:, c, :, :]
-                p2 = torch.quantile(ch.flatten(), 0.02)
-                p98 = torch.quantile(ch.flatten(), 0.98)
-                if p98 - p2 > 1e-5:
-                    tensor_for_model[:, c, :, :] = torch.clamp((ch - p2) / (p98 - p2), 0.0, 1.0)
-        else:
-            tensor_for_model = tensor_reflectance
+            model_input_np = colab5[:4]  # all other models: R,G,B,NIR
 
-        tensor_for_model = tensor_for_model.to(self.device)
-        tensor_reflectance = tensor_reflectance.to(self.device)
-        num_channels = tensor_reflectance.shape[1]
+        device = self.device
+        model = self.model
+        model.eval()
 
-        # ════════════════════════════════════════════════════════════════
-        # STEP 3: EXTRACT BANDS (USE REFLECTANCE FOR SPECTRAL INDICES)
-        # ════════════════════════════════════════════════════════════════
-        if raw_max <= 255.0 and raw_max > 2.0:
-            red, green, blue = tensor_reflectance[:, 0:1, :, :], tensor_reflectance[:, 1:2, :, :], tensor_reflectance[:, 2:3, :, :]
-            exg = (2.0 * green) - red - (blue * 2.0)
-            nir = torch.clamp(green + exg, min=0.0, max=1.0)
-            swir = None
-        else:
-            swir = tensor_reflectance[:, 4:5, :, :] if num_channels >= 5 else None
-            if band_order == "RGBN":     
-                red, green, blue, nir = tensor_reflectance[:, 0:1, :, :], tensor_reflectance[:, 1:2, :, :], tensor_reflectance[:, 2:3, :, :], tensor_reflectance[:, 3:4, :, :]
-            elif band_order == "NRGB":   
-                nir, red, green, blue = tensor_reflectance[:, 0:1, :, :], tensor_reflectance[:, 1:2, :, :], tensor_reflectance[:, 2:3, :, :], tensor_reflectance[:, 3:4, :, :]
-            else:  # BGRN
-                blue, green, red, nir = tensor_reflectance[:, 0:1, :, :], tensor_reflectance[:, 1:2, :, :], tensor_reflectance[:, 2:3, :, :], tensor_reflectance[:, 3:4, :, :]
-        
-        # ════════════════════════════════════════════════════════════════
-        # STEP 4: MODEL INFERENCE (USE CONTRAST-STRETCHED DATA)
-        # ════════════════════════════════════════════════════════════════
-        if raw_max <= 255.0 and raw_max > 2.0:
-            red_model, green_model, blue_model = tensor_for_model[:, 0:1, :, :], tensor_for_model[:, 1:2, :, :], tensor_for_model[:, 2:3, :, :]
-            exg_model = (2.0 * green_model) - red_model - (blue_model * 2.0)
-            nir_model = torch.clamp(green_model + exg_model, min=0.0, max=1.0)
-            model_input = torch.cat([red_model, green_model, blue_model, nir_model], dim=1)
-        else:
-            if band_order == "RGBN":
-                model_input = torch.cat([
-                    tensor_for_model[:, 0:1, :, :],  # R
-                    tensor_for_model[:, 1:2, :, :],  # G
-                    tensor_for_model[:, 2:3, :, :],  # B
-                    tensor_for_model[:, 3:4, :, :]   # N
-                ], dim=1)
-            elif band_order == "NRGB":
-                model_input = torch.cat([
-                    tensor_for_model[:, 1:2, :, :],  # R
-                    tensor_for_model[:, 2:3, :, :],  # G
-                    tensor_for_model[:, 3:4, :, :],  # B
-                    tensor_for_model[:, 0:1, :, :]   # N
-                ], dim=1)
-            else:  # BGRN
-                model_input = torch.cat([
-                    tensor_for_model[:, 2:3, :, :],  # R
-                    tensor_for_model[:, 1:2, :, :],  # G
-                    tensor_for_model[:, 0:1, :, :],  # B
-                    tensor_for_model[:, 3:4, :, :]   # N
-                ], dim=1)
-        
-        # If model expects 5 channels, append NDVI as the 5th channel
-        # to match training: img = [R, G, B, NIR], ndvi = (NIR-R)/(NIR+R) normalized to [0,1]
-        if getattr(self, "expected_in_ch", None) == 5:
-            ndvi_input = (nir - red) / (nir + red + 1e-6)
-            ndvi_input = (ndvi_input + 1) / 2
-            model_input = torch.cat([model_input, ndvi_input], dim=1)
+        def _starts(n: int, win: int, stride: int) -> list:
+            if n <= win:
+                return [0]
+            s = list(range(0, n - win + 1, stride))
+            if s[-1] != n - win:
+                s.append(n - win)
+            return s
 
-        probs = torch.sigmoid(self.model(model_input))
+        @torch.no_grad()
+        def predict_prob(x: np.ndarray) -> np.ndarray:
+            # x: (C, H, W) float32 -> (H, W) forest probability; sliding window + TTA.
+            C, H, W = x.shape
+            Hp, Wp = max(H, 512), max(W, 512)
+            if (Hp, Wp) != (H, W):
+                xp = np.zeros((C, Hp, Wp), np.float32)
+                xp[:, :H, :W] = x
+            else:
+                xp = x
+            acc = np.zeros((Hp, Wp), np.float32)
+            cnt = np.zeros((Hp, Wp), np.float32)
+            origins = [(y, xx) for y in _starts(Hp, 512, 384)
+                       for xx in _starts(Wp, 512, 384)]
+            for i in range(0, len(origins), 4):
+                chunk = origins[i:i + 4]
+                batch = torch.from_numpy(
+                    np.stack([xp[:, y:y + 512, xx:xx + 512] for y, xx in chunk])
+                ).to(device)
+                p = 0
+                for fl in [(), (3,), (2,), (2, 3)]:
+                    inp = torch.flip(batch, fl) if fl else batch
+                    out = model(inp)
+                    out = torch.sigmoid(out.float())
+                    p = p + (torch.flip(out, fl) if fl else out)
+                p = (p / 4.0)[:, 0].cpu().numpy()
+                for (y, xx), pi in zip(chunk, p):
+                    acc[y:y + 512, xx:xx + 512] += pi
+                    cnt[y:y + 512, xx:xx + 512] += 1
+            return (acc / np.maximum(cnt, 1))[:H, :W]
+
+        prob = predict_prob(model_input_np)
+        probs = torch.from_numpy(prob).unsqueeze(0).unsqueeze(0).to(device)  # (1,1,H,W)
+
+        # Reflectance bands (0-1) as torch tensors for spectral indices downstream.
+        red = torch.from_numpy(red_np).to(device)
+        green = torch.from_numpy(img[1]).to(device)
+        blue = torch.from_numpy(img[2]).to(device)
+        nir = torch.from_numpy(nir_np).to(device)
+        swir = None  # Colab 5-channel input (R,G,B,NIR,NDVI) has no SWIR band
+
+        # NDVI veto (use reflectance values)
         if enable_ndvi_veto:
-            ndvi = (nir - red) / (nir + red + 1e-8)
-            probs = torch.where(ndvi < ndvi_threshold, torch.zeros_like(probs), probs)
+            ndvi_t = torch.from_numpy(ndvi_np).unsqueeze(0).unsqueeze(0).to(device)
+            probs = torch.where(ndvi_t < ndvi_threshold, torch.zeros_like(probs), probs)
 
         final_mask = torch.zeros_like(probs)
         final_mask[probs > self.threshold] = 1.0

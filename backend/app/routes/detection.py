@@ -207,6 +207,7 @@ async def detect_change(
     image_t1: UploadFile = File(...),
     image_t2: UploadFile = File(...),
     model_name: str = Form("attention_unet"),
+    threshold: float = Form(0.5),
     contrast_stretch: bool = Form(True),
     percentile_2_98: bool = Form(True),
     esa_offset_fix: bool = Form(False),
@@ -218,20 +219,21 @@ async def detect_change(
     task_id = uuid.uuid4().hex[:12]
     validate_image_dimensions_safe(image_t1, image_t2, task_id)
     arr_t1, arr_t2 = load_image_to_numpy(image_t1), load_image_to_numpy(image_t2)
-    
+
     inf_kwargs = {
         "contrast_stretch": contrast_stretch, "percentile_2_98": percentile_2_98,
         "esa_offset_fix": esa_offset_fix, "enable_ndvi_veto": enable_ndvi_veto,
-        "ndvi_threshold": ndvi_threshold, "detect_snow_clouds": detect_snow_clouds, 
+        "ndvi_threshold": ndvi_threshold, "detect_snow_clouds": detect_snow_clouds,
         "band_order": band_order
     }
-    return run_pipeline(task_id, arr_t1, arr_t2, InferenceService(model_name=model_name), inf_kwargs)
+    return run_pipeline(task_id, arr_t1, arr_t2, InferenceService(model_name=model_name, threshold=threshold), inf_kwargs)
 
 @router.post("/detect-forest-snow", response_model=ChangeDetectionResponse)
 async def detect_forest_snow(
     image_t1: UploadFile = File(...),
     image_t2: UploadFile = File(...),
     model_name: str = Form("attention_unet"),
+    threshold: float = Form(0.5),
     contrast_stretch: bool = Form(True),
     percentile_2_98: bool = Form(True),
     esa_offset_fix: bool = Form(False),
@@ -243,14 +245,14 @@ async def detect_forest_snow(
     task_id = uuid.uuid4().hex[:12]
     validate_image_dimensions_safe(image_t1, image_t2, task_id)
     arr_t1, arr_t2 = load_image_to_numpy(image_t1), load_image_to_numpy(image_t2)
-    
+
     inf_kwargs = {
         "contrast_stretch": contrast_stretch, "percentile_2_98": percentile_2_98,
         "esa_offset_fix": esa_offset_fix, "enable_ndvi_veto": enable_ndvi_veto,
-        "ndvi_threshold": ndvi_threshold, "detect_snow_clouds": detect_snow_clouds, 
+        "ndvi_threshold": ndvi_threshold, "detect_snow_clouds": detect_snow_clouds,
         "band_order": band_order
     }
-    return run_pipeline(task_id, arr_t1, arr_t2, InferenceService(model_name=model_name), inf_kwargs)
+    return run_pipeline(task_id, arr_t1, arr_t2, InferenceService(model_name=model_name, threshold=threshold), inf_kwargs)
 
 @router.post("/detect-change-automated", response_model=ChangeDetectionResponse)
 async def detect_change_automated(query: STACQueryRequest):
@@ -285,7 +287,7 @@ async def detect_change_automated(query: STACQueryRequest):
         }
         
         # Execute the Sliding Window Inference
-        return run_pipeline(task_id, arr_t1, arr_t2, InferenceService(model_name=query.model_name), inf_kwargs)
+        return run_pipeline(task_id, arr_t1, arr_t2, InferenceService(model_name=query.model_name, threshold=query.threshold), inf_kwargs)
         
     except HTTPException as http_exc:
         raise http_exc

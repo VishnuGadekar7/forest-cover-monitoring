@@ -53,15 +53,35 @@ def _resolve_device(preference: str) -> torch.device:
     return torch.device(preference)
 
 
+def _unwrap_state_dict(state_dict: dict) -> dict:
+    """Return the raw weight dict from common checkpoint wrappers.
+
+    Handles checkpoints saved under 'model_state_dict', 'model_state', or
+    'state_dict' keys, as well as raw state-dicts.
+    """
+    for wrapper in ("model_state_dict", "model_state", "state_dict"):
+        if wrapper in state_dict and isinstance(state_dict[wrapper], dict):
+            return state_dict[wrapper]
+    return state_dict
+
+
 def _detect_input_channels(state_dict: dict) -> Optional[int]:
     """Inspect state_dict to find the expected input channels of the first conv layer.
+
+    Handles both flat state_dicts and checkpoints wrapped under 'model_state' /
+    'model_state_dict' / 'state_dict' keys.
 
     Looks for the first 4D weight tensor (conv weight: [out, in, kH, kW])
     where in is 3, 4, or 5. State dicts are ordered, so the first match is
     typically the model's input conv layer.
     """
+    state_dict = _unwrap_state_dict(state_dict)
     for key, value in state_dict.items():
-        if key.endswith('.weight') and value.ndim == 4:
+        if isinstance(value, dict):
+            found = _detect_input_channels(value)
+            if found is not None:
+                return found
+        if key.endswith(".weight") and getattr(value, "ndim", None) == 4:
             in_ch = int(value.shape[1])
             if in_ch in (3, 4, 5):
                 return in_ch
@@ -89,8 +109,7 @@ def _load_weights(model: nn.Module, weights_path: Optional[Path], device: torch.
     if weights_path and weights_path.exists():
         state_dict = torch.load(str(weights_path), map_location=device)
         # Handle both raw state_dicts and checkpoint dicts with 'model_state_dict' key
-        if "model_state_dict" in state_dict:
-            state_dict = state_dict["model_state_dict"]
+        state_dict = _unwrap_state_dict(state_dict)
         model.load_state_dict(state_dict, strict=True)
         logger.info(f"Loaded weights from {weights_path}")
         return _detect_input_channels(state_dict)
@@ -180,8 +199,7 @@ class ModelLoader:
         state_dict = None
         if weights_path and weights_path.exists():
             state_dict = torch.load(str(weights_path), map_location=self.device)
-            if "model_state_dict" in state_dict:
-                state_dict = state_dict["model_state_dict"]
+            state_dict = _unwrap_state_dict(state_dict)
             expected_in_ch = _detect_input_channels(state_dict)
             if expected_in_ch is not None:
                 logger.info(f"Checkpoint expects {expected_in_ch} input channels")

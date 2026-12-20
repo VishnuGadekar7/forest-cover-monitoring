@@ -18,7 +18,7 @@ import torch.nn as nn
 
 
 def build_model(
-    in_channels: int = 4,        # Sentinel-2: R, G, B, NIR
+    in_channels: int = 5,        # Sentinel-2: R, G, B, NIR + NDVI (5 channels, matches training)
     out_channels: int = 1,
     encoder_name: str = "resnet34",
     encoder_weights: str = None,  # ModelLoader injects trained .pth weights
@@ -28,7 +28,7 @@ def build_model(
     trained state_dict.
 
     Args:
-        in_channels:      Number of input bands (4 for RGB + NIR).
+        in_channels:      Number of input bands (5 for RGB + NIR + NDVI, matches training).
         out_channels:     1 for binary forest / non-forest mask.
         encoder_name:     ResNet variant (resnet34).
         encoder_weights:  None — weights injected by ModelLoader.

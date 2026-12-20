@@ -1,10 +1,6 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // Disable Turbopack due to Windows compatibility issues
-  experimental: {
-    turbo: false,
-  },
   // Allow image optimization for backend static assets
   images: {
     remotePatterns: [

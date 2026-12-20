@@ -97,6 +97,24 @@ def load_image(data: bytes) -> np.ndarray:
             raise ValueError(f"Image could not be parsed: {e2}")
 
 
+def prep_colab(arr4: np.ndarray) -> np.ndarray:
+    """Match Colab notebook `model_testing_4.ipynb` `prep_tile` exactly.
+
+    Input: (4, H, W) reflectance*10000 (R, G, B, NIR order).
+    Output: (5, H, W) float32 = [clip(arr/10000, 0, 1.5)/1.5, NDVI_norm_to_0_1].
+
+    This keeps all models compatible: 4-channel models consume the first 4
+    channels; 5-channel models (unetpp_attn) consume all 5 including NDVI.
+    """
+    if arr4.ndim != 3 or arr4.shape[0] != 4:
+        raise ValueError(f"prep_colab expects (4, H, W), got {arr4.shape}")
+    img = np.clip(arr4.astype(np.float32) / 10000.0, 0.0, 1.5) / 1.5
+    red, nir = img[0], img[3]
+    ndvi = (nir - red) / (nir + red + 1e-6)
+    ndvi = (ndvi + 1.0) / 2.0
+    return np.concatenate([img, ndvi[None]], axis=0).astype(np.float32)
+
+
 def preprocess(image_data: np.ndarray) -> Tuple[torch.Tensor, Tuple[int, int]]:
     """
     Resize + normalise a numpy array (H, W, C) into a model-ready float32 tensor.

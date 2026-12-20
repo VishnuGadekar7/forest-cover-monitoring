@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { UploadCloud, File as FileIcon, X, CheckCircle } from "lucide-react";
+import { getImagePreview } from "@/lib/imagePreview";
 
 interface UploadCardProps {
   label: string;
@@ -13,6 +14,33 @@ interface UploadCardProps {
 
 export default function UploadCard({ label, badge, file, onFile, onClear }: UploadCardProps) {
   const [dragging, setDragging] = useState(false);
+  const [preview, setPreview] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const prevUrl = useRef<string | null>(null);
+
+  useEffect(() => {
+    // Revoke the previously created preview object URL to avoid leaks.
+    if (prevUrl.current) {
+      URL.revokeObjectURL(prevUrl.current);
+      prevUrl.current = null;
+    }
+    if (!file) {
+      setPreview(null);
+      setPreviewLoading(false);
+      return;
+    }
+    setPreviewLoading(true);
+    getImagePreview(file)
+      .then((url) => {
+        prevUrl.current = url;
+        setPreview(url);
+        setPreviewLoading(false);
+      })
+      .catch(() => {
+        setPreview(null);
+        setPreviewLoading(false);
+      });
+  }, [file]);
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
@@ -28,8 +56,6 @@ export default function UploadCard({ label, badge, file, onFile, onClear }: Uplo
     const f = e.target.files?.[0];
     if (f) onFile(f);
   };
-
-  const preview = file ? URL.createObjectURL(file) : null;
 
   return (
     <div className="flex flex-col gap-3">
@@ -66,34 +92,51 @@ export default function UploadCard({ label, badge, file, onFile, onClear }: Uplo
         </label>
       ) : (
         <div className="relative rounded-xl overflow-hidden border border-green-500/30 group min-h-[200px]">
-          {/* Image preview */}
-          <img
-            src={preview!}
-            alt={label}
-            className="w-full h-full object-cover min-h-[200px]"
-          />
-          {/* Overlay on hover */}
-          <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2">
-            <CheckCircle className="w-8 h-8 text-green-400" />
-            <p className="text-xs text-slate-300 font-medium truncate max-w-[80%] text-center">
-              {file.name}
-            </p>
-          </div>
-          {/* Clear button */}
-          <button
-            onClick={onClear}
-            className="absolute top-2 right-2 w-7 h-7 rounded-full bg-red-500/80 hover:bg-red-500 flex items-center justify-center transition-colors z-10"
-          >
-            <X className="w-4 h-4 text-white" />
-          </button>
-          {/* File name bar */}
-          <div className="absolute bottom-0 left-0 right-0 bg-black/70 px-3 py-2 flex items-center gap-2">
-            <FileIcon className="w-3 h-3 text-slate-400 shrink-0" />
-            <span className="text-xs text-slate-300 truncate">{file.name}</span>
-            <span className="text-xs text-slate-600 shrink-0">
-              {(file.size / 1024).toFixed(0)} KB
-            </span>
-          </div>
+          {previewLoading ? (
+            <div className="w-full h-full min-h-[200px] flex items-center justify-center bg-slate-900/40">
+              <div className="flex flex-col items-center gap-2">
+                <div className="w-8 h-8 border-4 border-blue-400 border-t-transparent rounded-full animate-spin" />
+                <p className="text-xs text-slate-400">Decoding preview…</p>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Image preview — normalized 8-bit canvas, never black for 16-bit TIFFs */}
+              {preview ? (
+                <img
+                  src={preview}
+                  alt={label}
+                  className="w-full h-full object-cover min-h-[200px]"
+                />
+              ) : (
+                <div className="w-full h-full min-h-[200px] flex items-center justify-center bg-slate-900/40">
+                  <p className="text-xs text-slate-500">Preview unavailable</p>
+                </div>
+              )}
+              {/* Overlay on hover */}
+              <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2">
+                <CheckCircle className="w-8 h-8 text-green-400" />
+                <p className="text-xs text-slate-300 font-medium truncate max-w-[80%] text-center">
+                  {file.name}
+                </p>
+              </div>
+              {/* Clear button */}
+              <button
+                onClick={onClear}
+                className="absolute top-2 right-2 w-7 h-7 rounded-full bg-red-500/80 hover:bg-red-500 flex items-center justify-center transition-colors z-10"
+              >
+                <X className="w-4 h-4 text-white" />
+              </button>
+              {/* File name bar */}
+              <div className="absolute bottom-0 left-0 right-0 bg-black/70 px-3 py-2 flex items-center gap-2">
+                <FileIcon className="w-3 h-3 text-slate-400 shrink-0" />
+                <span className="text-xs text-slate-300 truncate">{file.name}</span>
+                <span className="text-xs text-slate-600 shrink-0">
+                  {(file.size / 1024).toFixed(0)} KB
+                </span>
+              </div>
+            </>
+          )}
         </div>
       )}
     </div>

@@ -178,7 +178,7 @@ export default function UploadPage() {
                 onChange={(e) => setSelectedModel(e.target.value)}
                 className="bg-transparent text-slate-200 text-sm font-bold outline-none cursor-pointer py-2 pr-6 appearance-none hover:text-white transition-colors"
               >
-                <option value="attention_unet" className="bg-slate-900">Attention U-Net (Default)</option>
+                <option value="attention_unet" className="bg-slate-900">Attention U-Net (Legacy)</option>
                  <option value="resnet_unet" className="bg-slate-900">ResNet U-Net (Fast)</option>
                  <option value="unet" className="bg-slate-900">U-Net (ResNet34)</option>
                  <option value="unetpp" className="bg-slate-900">UNet++ (Nested)</option>
