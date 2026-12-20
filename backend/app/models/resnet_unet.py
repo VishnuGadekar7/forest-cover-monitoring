@@ -18,7 +18,7 @@ import torch.nn as nn
 
 
 def build_model(
-    in_channels: int = 4,        # FIXED: Set to 4 for Sentinel-2 (RGB + NIR)
+    in_channels: int = 4,        # Sentinel-2: R, G, B, NIR (4 channels, matches resnet_unet.pth weights)
     out_channels: int = 1,
     encoder_name: str = "resnet34",
     encoder_weights: str = None, # FIXED: Prevent downloading redundant ImageNet weights

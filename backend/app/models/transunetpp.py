@@ -164,7 +164,7 @@ class TransUNetPlusPlus(nn.Module):
 
 
 def build_model(
-    in_channels: int = 4,        # Sentinel-2: R, G, B, NIR
+    in_channels: int = 5,        # Sentinel-2: R, G, B, NIR + NDVI (5 channels, matches training)
     out_channels: int = 1,
     base: int = 32,
     tr_layers: int = 4,
@@ -175,7 +175,7 @@ def build_model(
     Build TransUNet++ skeleton ready to receive trained state_dict.
 
     Args:
-        in_channels:   Number of input bands (4 for RGB + NIR).
+        in_channels:   Number of input bands (5 for RGB + NIR + NDVI).
         out_channels:  1 for binary forest / non-forest mask.
         base:          Base channel width (32).
         tr_layers:     Transformer encoder layers (4).

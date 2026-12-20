@@ -36,11 +36,9 @@ logger = logging.getLogger(__name__)
 # Map of registered PyTorch model names → their build_model factories
 _MODEL_REGISTRY: dict[str, str] = {
     "attention_unet": "app.models.attention_unet",
-    "resnet_unet":    "app.models.resnet_unet",
     "unet":           "app.models.resnet_unet",   # smp.Unet(resnet34) — same skeleton as resnet_unet
     "unetpp":         "app.models.unetpp",
     "unetpp_attn":    "app.models.unetpp_attn",
-    "transnet":       "app.models.transnet",
     "trans_unet":     "app.models.trans_unet",
     "transunetpp":    "app.models.transunetpp",
 }
@@ -124,8 +122,8 @@ def _load_weights(model: nn.Module, weights_path: Optional[Path], device: torch.
 class ModelLoader:
     """
     Manages loading and caching of different segmentation models.
-    Supports all 8 architectures: attention_unet, resnet_unet, unet,
-    unetpp, unetpp_attn, transnet, trans_unet, transunetpp.
+    Supports all 6 architectures: attention_unet, unet, unetpp, unetpp_attn,
+    trans_unet, transunetpp.
     """
     _instances: dict[str, "ModelLoader"] = {}
 
@@ -138,13 +136,11 @@ class ModelLoader:
         
         # Map of model names to expected weight filenames
         weight_map = {
-            "attention_unet": "attention_unet_best.h5",
-            "resnet_unet": "resnet_unet.pth",
-            "unet": "resnet_unet.pth",          # shares skeleton with resnet_unet
+            "attention_unet": "attention_unet.pt",
+            "unet": "unet.pth",          # 5-channel weights (R,G,B,NIR,NDVI)
             "unetpp": "unetpp.pth",
             "unetpp_attn": "unetpp_attn.pth",
             "trans_unet": "trans_unet.pth",
-            "transnet": "transnet.pth",
             "transunetpp": "transunetpp.pth",
         }
         

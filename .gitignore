@@ -29,6 +29,7 @@ __pycache__/
 backend/static/change_maps
 backend/app/weights/*.h5
 backend/app/weights/*.pth
+backend/weights/*.pt
 backend/scripts
 backend/static/historic_images/
 backend/static/news_data/

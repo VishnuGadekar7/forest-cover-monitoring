@@ -33,7 +33,7 @@ export default function UploadPage() {
   const [activeTab, setActiveTab] = useState<"manual" | "automated" | "snow">("manual");
   const [imageT1, setImageT1] = useState<File | null>(null);
   const [imageT2, setImageT2] = useState<File | null>(null);
-  const [selectedModel, setSelectedModel] = useState("attention_unet");
+  const [selectedModel, setSelectedModel] = useState("unet");
   const [settings, setSettings] = useState<InferenceSettings>(defaultSettings);
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -178,13 +178,11 @@ export default function UploadPage() {
                 onChange={(e) => setSelectedModel(e.target.value)}
                 className="bg-transparent text-slate-200 text-sm font-bold outline-none cursor-pointer py-2 pr-6 appearance-none hover:text-white transition-colors"
               >
-                <option value="attention_unet" className="bg-slate-900">Attention U-Net (Legacy)</option>
-                 <option value="resnet_unet" className="bg-slate-900">ResNet U-Net (Fast)</option>
+                <option value="attention_unet" className="bg-slate-900">Attention U-Net</option>
                  <option value="unet" className="bg-slate-900">U-Net (ResNet34)</option>
                  <option value="unetpp" className="bg-slate-900">UNet++ (Nested)</option>
                  <option value="unetpp_attn" className="bg-slate-900">UNet++ Attention (SCSE)</option>
-                 <option value="transnet" className="bg-slate-900">TransNet (Hybrid)</option>
-                 <option value="trans_unet" className="bg-slate-900">Trans-UNet (Advanced)</option>
+                 <option value="trans_unet" className="bg-slate-900">SegFormer (legacy)</option>
                  <option value="transunetpp" className="bg-slate-900">TransUNet++ (Transformer)</option>
               </select>
               <div className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none">
